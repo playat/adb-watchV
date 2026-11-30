@@ -26,6 +26,7 @@ import subprocess
 import threading
 import time
 import tkinter as tk
+import tkinter.ttk as ttk
 
 # ---------------------------------------------------------------- 高 DPI
 
@@ -124,7 +125,9 @@ VK_EXTRA = {
     ",": 0xBC, ".": 0xBE, "/": 0xBF,
 }
 
-WIN_W = px(430)
+WIN_W = px(474)
+IP_SEGS = 4                                  # IPv4 就四段，多一段少一段都不叫 IP
+OCTET_VALUES = [str(i) for i in range(256)]  # 每段的下拉候选，0~255
 MSG_MAX_H = px(190)       # 文本区最多这么高，再长就滚动
 MSG_MIN_H = px(58)        # 太短会显得窗口在抖
 DURATION_MS = 300
@@ -504,10 +507,12 @@ class Bar:
         self._sep()
         self.btn_reset = self._button("↺", app.restart, color=WARN)
 
-        # wraplength 而不是 width：文案长了就换行，绝不把条撑宽
+        # wraplength 而不是 width：文案长了就换行，绝不把条撑宽。
+        # 先不 pack —— 空 Label 本身就有一行字高，会让条底多出十几像素的死白。
+        # 有提示时才 pack 出来，提示消失就 pack_forget 收回去。
         self.msg = tk.Label(self.inner, text="", bg=BAR_BG, fg=ERR,
                             font=(FONT, 8), wraplength=px(48), justify="center")
-        self.msg.pack(fill="x", pady=(0, px(3)))
+        self._msg_packed = False
 
         for w in (self.win, self.inner, self.grip):
             w.bind("<Button-3>", self._menu)
@@ -602,11 +607,28 @@ class Bar:
             value = BAR_ALPHA
         self._set_alpha(value)
 
+    # ---- 提示行：有内容才占位 ----
+
+    def _show_msg(self, text, color):
+        self.msg.configure(text=text, fg=color)
+        if not self._msg_packed:
+            self.msg.pack(fill="x", pady=(0, px(3)))
+            self._msg_packed = True
+
+    def _hide_msg(self):
+        self.msg.configure(text="")
+        if self._msg_packed:
+            self.msg.pack_forget()
+            self._msg_packed = False
+
     # ---- 状态 ----
 
     def note(self, text):
         self._flash_seq += 1        # 常驻提示一出现，就别让 flash 的定时器再清它
-        self.msg.configure(text=text, fg=ERR)
+        if text:
+            self._show_msg(text, ERR)
+        else:
+            self._hide_msg()
         self._alert = bool(text)
         self._refresh_alpha()
 
@@ -614,13 +636,13 @@ class Bar:
         """临时提示，几秒后自己消失。"""
         self._flash_seq += 1
         seq = self._flash_seq
-        self.msg.configure(text=text, fg=WARN)
+        self._show_msg(text, WARN)
         self._alert = True
         self._refresh_alpha()
 
         def clear():
             if seq == self._flash_seq and self.msg.cget("text") == text:
-                self.msg.configure(text="")
+                self._hide_msg()
                 self._alert = False
                 self._refresh_alpha()
 
@@ -630,7 +652,7 @@ class Bar:
             pass
 
     def clear_note(self):
-        self.msg.configure(text="")
+        self._hide_msg()
         self._alert = False
         self._refresh_alpha()
 
@@ -674,10 +696,12 @@ class App:
         self.size = (0, 0)
         self.bar = None
         self.ok_btn = None
-        self.ip_entry = None
+        self.octets = []             # 4 段 IP 输入框
+        self.port_entry = None
         self.code_entry = None
         self.manual_cp = None        # 手动连接时输入的地址，配对后还要用它兜底
         self.notes = set()           # 扫到过的连接地址，配对时反查
+        self.recent = []             # [(host, port)] 见过的地址，最近的在前，喂给下拉框
         self.ui_queue = queue.Queue()
         self.gesture_lock = threading.Lock()
         self.busy = False
@@ -692,7 +716,73 @@ class App:
 
     # ============================================================ 界面骨架
 
+    def _init_ttk(self):
+        """把 ttk 拉成深色，并且统一成可自定义颜色的 clam 主题。
+
+        Windows 默认的 vista 主题会把 Combobox 的底色画成系统白，改不动；
+        clam 是纯 Tk 绘制的，颜色全听样式表的。这个程序别处没用 ttk，
+        换主题不会影响任何现有控件。
+        """
+        st = ttk.Style(self.root)
+        try:
+            st.theme_use("clam")
+        except tk.TclError:
+            pass
+        try:
+            st.configure("Dark.TCombobox",
+                         fieldbackground=ENTRY_BG, background=BTN_BG,
+                         foreground=FG, arrowcolor=FG, arrowsize=px(9),
+                         bordercolor=BORDER, lightcolor=ENTRY_BG,
+                         darkcolor=ENTRY_BG, insertcolor=FG,
+                         selectbackground=ACCENT, selectforeground=BG,
+                         padding=(px(6), px(2)))
+            st.map("Dark.TCombobox",
+                   fieldbackground=[("readonly", ENTRY_BG), ("disabled", PANEL)],
+                   bordercolor=[("focus", ACCENT)],
+                   lightcolor=[("focus", ENTRY_BG)],
+                   darkcolor=[("focus", ENTRY_BG)],
+                   arrowcolor=[("active", ACCENT)])
+        except tk.TclError:
+            pass
+        # 普通输入框也换成 ttk，否则和下拉框放一行会一边有描边一边没有
+        try:
+            st.configure("Dark.TEntry",
+                         fieldbackground=ENTRY_BG, foreground=FG,
+                         insertcolor=FG, bordercolor=BORDER,
+                         lightcolor=BORDER, darkcolor=BORDER,
+                         selectbackground=ACCENT, selectforeground=BG,
+                         padding=(px(6), px(2)))
+            st.map("Dark.TEntry",
+                   bordercolor=[("focus", ACCENT)],
+                   lightcolor=[("focus", ACCENT)],
+                   darkcolor=[("focus", ACCENT)])
+        except tk.TclError:
+            pass
+        # 下拉列表自带的那根滚动条是 ttk 的，漏掉它就露出一条浅灰。
+        # 注意 ttk::scrollbar 的实际样式名是 Vertical.TScrollbar，
+        # 只配 TScrollbar 是不生效的（踩过）。
+        for sb in ("TScrollbar", "Vertical.TScrollbar", "Horizontal.TScrollbar"):
+            try:
+                st.configure(sb, background=BTN_BG, troughcolor=BG,
+                             bordercolor=BG, lightcolor=BTN_BG,
+                             darkcolor=BTN_BG, arrowcolor=MUTED, gripcount=0)
+                st.map(sb, background=[("active", BORDER)])
+            except tk.TclError:
+                pass
+        # 下拉列表外面还包了一圈 ComboboxPopdownFrame，默认也是浅色
+        try:
+            st.configure("ComboboxPopdownFrame", background=PANEL,
+                         bordercolor=BORDER, borderwidth=1, relief="solid")
+        except tk.TclError:
+            pass
+        # 下拉那个列表是个普通 Tk Listbox，不走 ttk 样式，只能走 option 数据库
+        for k, v in (("background", PANEL), ("foreground", FG),
+                     ("selectBackground", ACCENT), ("selectForeground", BG),
+                     ("font", (FONT, 10)), ("borderWidth", 0)):
+            self.root.option_add("*TCombobox*Listbox." + k, v)
+
     def _build(self):
+        self._init_ttk()
         wrap = tk.Frame(self.root, bg=BG, padx=px(18), pady=px(14))
         wrap.pack(fill="both", expand=True)
 
@@ -917,6 +1007,10 @@ class App:
 
             targets = self.adb.connect_targets()
             self.notes.update(targets)
+            for t in targets:                       # 扫到的地址顺手存进下拉候选
+                saw = parse_hostport(t)
+                if saw:
+                    self._remember(*saw)
 
             for t in targets:
                 if not self._alive(rid):
@@ -1037,31 +1131,190 @@ class App:
         for w in self.body.winfo_children():
             w.destroy()
         self.ok_btn = None
-        self.ip_entry = None
+        self.octets = []
+        self.port_entry = None
         self.code_entry = None
         self.busy = False
 
     def _entry(self, parent, value="", width=17):
-        e = tk.Entry(parent, bg=ENTRY_BG, fg=FG, insertbackground=FG,
-                     relief="flat", font=(FONT, 10), width=width,
-                     highlightthickness=px(1), highlightbackground=BORDER,
-                     highlightcolor=ACCENT)
+        e = ttk.Entry(parent, font=(FONT, 10), width=width, style="Dark.TEntry")
         e.insert(0, value)
-        e.icursor("end")
+        if value:
+            e.icursor("end")
         return e
 
-    def _ok(self, parent, command, text="✓", color=ACCENT):
-        b = tk.Button(parent, text=text, command=command, font=(SYMBOL_FONT, 12),
+    def _picker(self, parent, value="", width=14, values=()):
+        """能打字也能下拉选的输入框：ttk.Combobox 套深色样式。
+
+        state="normal" 是关键，readonly 就只让选了。
+        """
+        cb = ttk.Combobox(parent, values=list(values), width=width,
+                          font=(FONT, 10), style="Dark.TCombobox",
+                          state="normal", justify="left")
+        cb.set(value)
+        if value:
+            cb.icursor("end")
+        return cb
+
+    # ---- 地址历史：喂下拉框，只存内存，不落盘 ----
+
+    def _remember(self, host, port):
+        try:
+            item = (host, int(port))
+        except (TypeError, ValueError):
+            return
+        if item in self.recent:
+            self.recent.remove(item)
+        self.recent.insert(0, item)
+        del self.recent[12:]
+
+    def _hist_ports(self, host=""):
+        """传了 host 就只列这台机器的端口；没传就全列，末尾垫个 5555。"""
+        out = []
+        for h, p in self.recent:
+            if host and h != host:
+                continue
+            s = str(p)
+            if s not in out:
+                out.append(s)
+        if not host and "5555" not in out:
+            out.append("5555")
+        return out
+
+    def _num_picker(self, parent, value, width, lo, hi, values=(), step=1):
+        """数字框：能打字、能下拉、滚轮直接加减。"""
+        cb = self._picker(parent, value, width, values)
+        cb.bind("<MouseWheel>", lambda e, w=cb: self._bump(w, lo, hi, step, e))
+        return cb
+
+    def _bump(self, w, lo, hi, step, event):
+        try:
+            n = int(w.get().strip())
+        except ValueError:
+            n = lo
+        n = max(lo, min(hi, n + (step if event.delta > 0 else -step)))
+        w.set(str(n))
+        w.icursor("end")
+        return "break"                  # 别让滚轮事件再冒泡去滚文本区
+
+    def _sync_ports(self, _event=None):
+        """前四段拼出 host，端口候选就跟着换。"""
+        if not self.port_entry or not self.octets:
+            return
+        host = ".".join(w.get().strip() for w in self.octets)
+        self.port_entry.configure(values=self._hist_ports(host))
+
+    def _spread(self, txt, idx):
+        """把一整串地址铺到各段上（粘贴 192.168.88.9:42123 这种）。"""
+        host, _, port = txt.partition(":")
+        parts = [p for p in host.split(".") if p != ""]
+        for i, p in enumerate(parts[:IP_SEGS - idx]):
+            if p.isdigit():
+                self.octets[idx + i].set(str(min(255, int(p))))
+        port = port.strip()
+        if port.isdigit():
+            self.port_entry.set(str(min(65535, int(port))))
+
+    def _octet_typed(self, idx):
+        """打一个 . 就跳到下一段；粘进整串就整行拆开。"""
+        w = self.octets[idx]
+        txt = w.get().strip()
+        if txt.endswith("."):
+            w.set(txt[:-1].strip())
+            if idx + 1 < IP_SEGS:
+                nxt = self.octets[idx + 1]
+                nxt.focus_set()
+                nxt.selection_range(0, "end")
+            return
+        if ":" in txt or "." in txt:
+            self._spread(txt, idx)
+        self._sync_ports()
+
+    def _addr_row(self, f, host="", port="", row=0, label="IP", pady=0):
+        """一行地址：4 段数字 + 固定小数点 + 固定冒号 + 端口。
+
+        返回下一列列号，按钮由调用方接着往右摆。
+        """
+        octs = [o for o in host.split(".") if o != ""][:IP_SEGS]
+        octs += [""] * (IP_SEGS - len(octs))
+        if not any(octs):
+            octs = ["192", "168", "88", ""]
+
+        tk.Label(f, text=label, bg=BG, fg=MUTED, font=(FONT, 9)).grid(
+            row=row, column=0, sticky="w", pady=pady)
+
+        self.octets = []
+        col = 1
+        for i in range(IP_SEGS):
+            if i:
+                # 小数点也是死标签，跟冒号一个道理
+                tk.Label(f, text=".", bg=BG, fg=MUTED,
+                         font=(FONT, 11)).grid(row=row, column=col, padx=px(1))
+                col += 1
+            w = self._num_picker(f, octs[i], 3, 0, 255, OCTET_VALUES)
+            w.grid(row=row, column=col, sticky="we",
+                   padx=(px(6) if i == 0 else 0, 0), pady=pady)
+            w.bind("<KeyRelease>", lambda e, idx=i: self._octet_typed(idx))
+            w.bind("<<ComboboxSelected>>", lambda e, idx=i: self._octet_typed(idx))
+            self.octets.append(w)
+            col += 1
+
+        tk.Label(f, text=":", bg=BG, fg=MUTED,
+                 font=(FONT, 11)).grid(row=row, column=col, padx=px(6))
+        col += 1
+
+        self.port_entry = self._num_picker(f, port, 6, 1, 65535,
+                                           self._hist_ports(host))
+        self.port_entry.grid(row=row, column=col, sticky="we",
+                             padx=(0, px(8)), pady=pady)
+        return col + 1
+
+    def _read_addr(self):
+        """四段 + 端口 -> ((host, port), "") 或 (None, 错误文案)。"""
+        seg = []
+        for i, w in enumerate(self.octets):
+            t = w.get().strip()
+            if not t:
+                return None, "第 %d 段是空的。" % (i + 1)
+            if not t.isdigit():
+                return None, "第 %d 段只认半角数字。" % (i + 1)
+            n = int(t)
+            if not 0 <= n <= 255:
+                return None, "第 %d 段得在 0~255 之间。" % (i + 1)
+            seg.append(str(n))
+
+        port = self.port_entry.get().strip()
+        if not port:
+            return None, "端口不能空 —— IP 后面冒号右边那串数字。"
+        if not port.isdigit() or not 1 <= int(port) <= 65535:
+            return None, "端口应该是 1~65535 的数字。"
+        return (".".join(seg), port), ""
+
+    def _ok(self, parent, command, text="✓", color=ACCENT, height=0):
+        """方形图标按钮。给了 height（像素）就钉死高度，跟输入框对齐。
+
+        tk.Button 的高度只能按"行"算，跟 ttk 输入框的自然高度差几个像素，
+        sticky="ns" 又会被格子拉长。所以塞进一个固定尺寸的 Frame 里用 place 铺满。
+        """
+        box = tk.Frame(parent, bg=BG)
+        b = tk.Button(box, text=text, command=command, font=(SYMBOL_FONT, 12),
                       bg=BTN_BG, fg=color, activebackground=BTN_HOVER,
                       activeforeground=color, relief="flat", bd=0,
                       highlightthickness=0, width=3, cursor="hand2")
         b.bind("<Enter>", lambda e: b.configure(bg=BTN_HOVER))
         b.bind("<Leave>", lambda e: b.configure(bg=BTN_BG))
-        return b
+        # 按钮的父必须是这个盒子：place 是相对父控件算的，
+        # 挂到外层 Frame 上的话 relwidth=1 会把整行铺满、盖住输入框
+        box.configure(width=b.winfo_reqwidth(),
+                      height=height or b.winfo_reqheight())
+        box.pack_propagate(False)
+        b.place(x=0, y=0, relwidth=1, relheight=1)
+        box.btn = b
+        return box
 
-    def _scan_btn(self, parent):
-        """⟳ —— 回到扫描模式。收起的图标按钮，跟 ✓ 排一起。"""
-        return self._ok(parent, self.start_scan, "⟳", color=MUTED)
+    def _scan_btn(self, parent, height=0):
+        """⟳ —— 回到扫描模式。跟 ✓ 一样高，跟输入框一样高。"""
+        return self._ok(parent, self.start_scan, "⟳", MUTED, height)
 
     def on_escape(self, _event=None):
         """Esc 只在扫描阶段有意义：停下扫描，长出输入模块。"""
@@ -1077,34 +1330,53 @@ class App:
         self.state = "manual"
         self.clear_body()
         self.error("")
-        self.say("手动连接", "手机『无线调试』主页上的 IP:端口。填完点 ✓ 或回车；点 ⟳ 回去继续扫描。")
+        self.say("手动连接",
+                 "照着手机『无线调试』首页那行填：四段 IP 和端口。每段能打字、能下拉，"
+                 "滚轮压上去加减；打完一段自动跳下一段。")
         self.dot_color(WARN)
 
         f = tk.Frame(self.body, bg=BG)
         f.pack(fill="x")
-        f.columnconfigure(1, weight=1)
 
-        tk.Label(f, text="连接 IP:端口", bg=BG, fg=MUTED,
-                 font=(FONT, 9)).grid(row=0, column=0, sticky="w")
-        self.ip_entry = self._entry(f, "192.168.88.", 15)
-        self.ip_entry.grid(row=0, column=1, sticky="we", padx=(px(10), px(8)))
-        self.ok_btn = self._ok(f, self.do_manual)
-        self.ok_btn.grid(row=0, column=2, sticky="ns")
-        self._scan_btn(f).grid(row=0, column=3, sticky="ns", padx=(px(6), 0))
+        col = self._addr_row(f, self._last_host(), self._last_port(), row=0)
 
-        self.ip_entry.bind("<Return>", lambda e: self.do_manual())
-        self.ip_entry.focus_set()
+        f.update_idletasks()
+        h = self.port_entry.winfo_reqheight()      # 按钮照着输入框的实测高度做
+        box = self._ok(f, self.do_manual, height=h)
+        self.ok_btn = box.btn
+        box.grid(row=0, column=col)
+        self._scan_btn(f, h).grid(row=0, column=col + 1, padx=(px(6), 0))
+
+        for w in self.octets + [self.port_entry]:
+            w.bind("<Return>", lambda e: self.do_manual())
+        self.octets[-1].bind("<Return>", lambda e: self.port_entry.focus_set())
+        self._focus_octet()
         self.fit()
+
+    def _focus_octet(self):
+        """光标落在第一个还空着的段，否则落在最后一段（改它最快）。"""
+        for w in self.octets:
+            if not w.get().strip():
+                w.focus_set()
+                return
+        self.octets[-1].focus_set()
+        self.octets[-1].selection_range(0, "end")
+
+    def _last_host(self):
+        return self.recent[0][0] if self.recent else ""
+
+    def _last_port(self):
+        return str(self.recent[0][1]) if self.recent else ""
 
     def do_manual(self):
         if self.busy or self.state != "manual":
             return
-        text = self.ip_entry.get().strip()
-        hp = parse_hostport(text, 5555)
-        if not hp or not text.isascii() or " " in text:
-            self.error("地址不对，应该像 192.168.88.9:42123 这样（只认半角字符）。")
+        hp, why = self._read_addr()
+        if not hp:
+            self.error(why)
             return
-        target = "%s:%d" % hp
+        target = "%s:%s" % hp
+        self._remember(hp[0], hp[1])
         self.manual_cp = target
         self.notes.add(target)
 
@@ -1156,50 +1428,55 @@ class App:
 
         f = tk.Frame(self.body, bg=BG)
         f.pack(fill="x")
-        f.columnconfigure(1, weight=1)
 
-        tk.Label(f, text="配对 IP:端口", bg=BG, fg=MUTED,
-                 font=(FONT, 9)).grid(row=0, column=0, sticky="w", pady=px(2))
-        self.ip_entry = self._entry(f, (hint_host + ":") if hint_host else "192.168.88.", 15)
-        self.ip_entry.grid(row=0, column=1, sticky="we", padx=(px(10), px(8)), pady=px(2))
+        col = self._addr_row(f, hint_host, "", row=0, label="配对 IP", pady=px(2))
 
         tk.Label(f, text="配对码", bg=BG, fg=MUTED,
                  font=(FONT, 9)).grid(row=1, column=0, sticky="w", pady=px(2))
         self.code_entry = self._entry(f, "", 15)
-        self.code_entry.grid(row=1, column=1, sticky="we", padx=(px(10), px(8)), pady=px(2))
+        self.code_entry.grid(row=1, column=1, columnspan=col - 1, sticky="we",
+                             padx=(px(6), px(8)), pady=px(2))
 
-        self.ok_btn = self._ok(f, self.do_pair, "✓")
-        self.ok_btn.grid(row=0, column=2, rowspan=2, sticky="ns")
-        self._scan_btn(f).grid(row=0, column=3, rowspan=2, sticky="ns",
-                               padx=(px(6), 0))
+        f.update_idletasks()
+        h = self.port_entry.winfo_reqheight()
+        box = self._ok(f, self.do_pair, height=h)
+        self.ok_btn = box.btn
+        box.grid(row=0, column=col, pady=px(2))
+        self._scan_btn(f, h).grid(row=0, column=col + 1, padx=(px(6), 0),
+                                  pady=px(2))
 
         back = tk.Label(f, text="← 返回手动连接", bg=BG, fg=MUTED,
                         font=(FONT, 8), cursor="hand2")
-        back.grid(row=2, column=0, columnspan=3, sticky="w", pady=(px(6), 0))
+        back.grid(row=2, column=0, columnspan=col + 2, sticky="w",
+                  pady=(px(6), 0))
         back.bind("<Button-1>", lambda e: self.show_manual())
         back.bind("<Enter>", lambda e: back.configure(fg=FG))
         back.bind("<Leave>", lambda e: back.configure(fg=MUTED))
 
-        self.ip_entry.bind("<Return>", lambda e: self.code_entry.focus_set())
+        for w in self.octets:
+            w.bind("<Return>", lambda e: self.port_entry.focus_set())
+        self.port_entry.bind("<Return>", lambda e: self.code_entry.focus_set())
         self.code_entry.bind("<Return>", lambda e: self.do_pair())
-        (self.code_entry if hint_host else self.ip_entry).focus_set()
+        if hint_host:
+            self.port_entry.focus_set()
+        else:
+            self._focus_octet()
         self.fit()
 
     def do_pair(self):
         if self.busy or self.state != "pair":
             return
-        addr_text = self.ip_entry.get().strip()
+        hp, why = self._read_addr()
         code = self.code_entry.get().strip()
 
-        hp = parse_hostport(addr_text, 5555)
-        if not hp or not addr_text.isascii() or " " in addr_text:
-            self.error("配对地址不对，应该像 192.168.88.9:37123 这样。")
+        if not hp:
+            self.error(why)
             return
         if not re.fullmatch(r"\d{6}", code):
             self.error("配对码是 6 位数字，在手机的配对弹窗里。")
             return
 
-        addr = "%s:%d" % hp
+        addr = "%s:%s" % hp
         # 拿连接端口去配对必卡死：端口开着，但对面不是配对服务
         if addr in self.notes:
             self.error("%s 是【连接端口】，配对要填弹窗里那个（每次都不一样）。" % addr)

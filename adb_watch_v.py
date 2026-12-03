@@ -8,7 +8,8 @@ adb-watchV —— Python + tkinter 版（原 PowerShell 版的 GUI 重构）
     · 端口通但握不上手（没配对 / 配对码过期）→ 模块换成配对，填配对端口 + 配对码，点 ✓ 主动配对
 
 悬浮操作条（默认屏幕正中，可拖动；右键可退出）：
-    ▲ 上滑      ● 点按      ▼ 下滑      ↺ 重启（重新走一遍连接流程）
+    ↑ 上滑      ◎ 点按      ↓ 下滑      ↺ 重启（重新走一遍连接流程）
+    Canvas 矢量图标 + 竖向渐变 + Win11 圆角；悬停那格垫青色圆角底、图标转青
 
 连接逻辑与原版一致：
     · 开扫前 adb kill-server，清掉死连接和旧 mDNS 缓存
@@ -27,6 +28,17 @@ import threading
 import time
 import tkinter as tk
 import tkinter.ttk as ttk
+
+# 悬浮条的渐变和图标用 Pillow 画：tk 的 Canvas 不抗锯齿，圆和斜边全是毛刺。
+# 没装 Pillow 也能跑，只是退回 Canvas 画法，会有点锯齿。
+try:
+    from PIL import Image as _PILImage
+    from PIL import ImageDraw as _PILDraw
+    from PIL import ImageTk as _PILTk
+    _PIL_OK = True
+except Exception:
+    _PILImage = _PILDraw = _PILTk = None
+    _PIL_OK = False
 
 # ---------------------------------------------------------------- 高 DPI
 
@@ -87,9 +99,15 @@ ERR = "#f28b82"
 BTN_BG = "#34373d"
 BTN_HOVER = "#43474e"
 
-BAR_BG = "#232529"
-BAR_HOVER = "#34373d"
-BAR_GRIP = "#2c2f34"
+# 悬浮条：冷蓝黑渐变 + 青色强调，Win11 圆角
+BAR_CV_TOP = "#0c141f"      # 渐变顶色
+BAR_CV_BOT = "#121e2c"      # 渐变底色
+BAR_EDGE = "#24425f"        # 1px 细边
+BAR_GRIP = "#33566f"        # 顶部把手
+BAR_ICON = "#9cb4cc"        # 图标静默色
+BAR_HOT = "#16304a"         # 悬停按钮的底
+BAR_HOT_EDGE = "#2c7ba0"    # 悬停按钮的描边
+BAR_WARM = "#e8b27a"        # 重启键：暖色，跟三个手势区分开
 
 BAR_ALPHA = 0.10            # 平时 10% 不透明：几乎只剩个影子，压在最上层也不挡
 BAR_ALPHA_HOVER = 0.98      # 鼠标移上去变清晰，方便点准
@@ -475,8 +493,32 @@ class HotKeys:
 
 # ---------------------------------------------------------------- 悬浮操作条
 
+def _rgb(hex_color):
+    """'#0c141f' -> (12, 20, 31)，给 Pillow 用。"""
+    return tuple(int(hex_color[i:i + 2], 16) for i in (1, 3, 5))
+
+
+def _round_rect(cv, x0, y0, x1, y1, r, **kw):
+    """Canvas 画圆角矩形。tk 没有原生圆角，用平滑多边形凑，深色底上看不出锯齿。"""
+    r = max(1, int(r))
+    pts = (x0 + r, y0, x1 - r, y0, x1, y0, x1, y0 + r,
+           x1, y1 - r, x1, y1, x1 - r, y1, x0 + r, y1,
+           x0, y1, x0, y1 - r, x0, y0 + r, x0, y0)
+    return cv.create_polygon(pts, smooth=True, **kw)
+
+
 class Bar:
-    """竖着的悬浮条：▲ 上滑 / ● 点按 / ▼ 下滑 / ↺ 重启。可拖动，右键退出。"""
+    """竖着的悬浮条：上滑 / 点按 / 下滑 / 重启。图标是 Canvas 矢量的，可拖动，右键退出。"""
+
+    W = 58              # 逻辑宽度（再窄「设备已离线」就折行了）
+    GRIP_H = 13         # 顶部把手区
+    BTN_H = 42
+    GAP = 2
+    PAD_B = 6
+    MSG_H = 17
+    MSG_GAP = 3
+
+    ORDER = (("up", "上滑"), ("tap", "点按"), ("down", "下滑"), ("reset", "重启"))
 
     def __init__(self, app):
         self.app = app
@@ -484,60 +526,268 @@ class Bar:
         self.win.overrideredirect(True)
         self.win.attributes("-topmost", True)
         self.win.attributes("-alpha", BAR_ALPHA)
-        self.win.configure(bg=BORDER)
+        self.win.configure(bg=BAR_CV_TOP)
+
         self._hover_job = None
         self._flash_seq = 0
         self._hovering = False
         self._alert = False
+        self._hot = None            # 鼠标正压在哪个按钮上
+        self._msg_text = ""
+        self._press = None          # (x_root, y_root, 按下的按钮)
+        self._grab_off = None       # 拖动时鼠标相对窗口左上角的偏移
+        self._moved = False
+        self._cur = None            # 当前鼠标样式，避免每帧重复设置
+        self._h = px(self._height())    # 画布当前高度（物理像素）
 
-        self.inner = tk.Frame(self.win, bg=BAR_BG)
-        self.inner.pack(padx=px(1), pady=px(1))
+        self.cv = tk.Canvas(self.win, bg=BAR_CV_TOP, bd=0, highlightthickness=0,
+                            width=px(self.W), height=self._h)
+        self.cv.pack()
 
-        # 顶部细条：专门用来拖
-        self.grip = tk.Frame(self.inner, bg=BAR_GRIP, height=px(14), cursor="fleur")
-        self.grip.pack(fill="x")
-        self.grip.bind("<Button-1>", self._drag_start)
-        self.grip.bind("<B1-Motion>", self._drag)
-
-        self.btn_up = self._button("▲", lambda: app.gesture("up"))
-        self._sep()
-        self.btn_tap = self._button("●", lambda: app.gesture("tap"))
-        self._sep()
-        self.btn_down = self._button("▼", lambda: app.gesture("down"))
-        self._sep()
-        self.btn_reset = self._button("↺", app.restart, color=WARN)
-
-        # wraplength 而不是 width：文案长了就换行，绝不把条撑宽。
-        # 先不 pack —— 空 Label 本身就有一行字高，会让条底多出十几像素的死白。
-        # 有提示时才 pack 出来，提示消失就 pack_forget 收回去。
-        self.msg = tk.Label(self.inner, text="", bg=BAR_BG, fg=ERR,
-                            font=(FONT, 8), wraplength=px(48), justify="center")
-        self._msg_packed = False
-
-        for w in (self.win, self.inner, self.grip):
-            w.bind("<Button-3>", self._menu)
-
-        # 透明度是整窗生效的，所以鼠标进到任何一个子控件都算「进入悬浮条」
-        self._bind_hover(self.win)
+        self._build()
+        self._bind()
+        self._corner()
 
     # ---- 构建 ----
 
-    def _button(self, glyph, command, color=FG):
-        lbl = tk.Label(self.inner, text=glyph, bg=BAR_BG, fg=color,
-                       font=(SYMBOL_FONT, 15), width=4, pady=px(6), cursor="hand2")
-        lbl.pack(fill="x")
+    def _base_h(self):
+        """四个按钮 + 顶部把手，不含底部提示行。"""
+        return (self.GRIP_H + len(self.ORDER) * self.BTN_H
+                + (len(self.ORDER) - 1) * self.GAP)
 
-        def press(_e=None):
-            command()
-            return "break"
+    def _height(self):
+        """没有提示时的逻辑高度；有提示由 _resize() 按文字实际行数算。"""
+        return self._base_h() + self.PAD_B
 
-        lbl.bind("<Button-1>", press)
-        lbl.bind("<Enter>", lambda e: lbl.configure(bg=BAR_HOVER))
-        lbl.bind("<Leave>", lambda e: lbl.configure(bg=BAR_BG))
-        return lbl
+    def _span(self, key):
+        """某个按钮的上下边界（物理像素）。"""
+        y = px(self.GRIP_H)
+        for k, _ in self.ORDER:
+            if k == key:
+                return y, y + px(self.BTN_H)
+            y += px(self.BTN_H) + px(self.GAP)
+        return y, y
 
-    def _sep(self):
-        tk.Frame(self.inner, bg=BORDER, height=px(1)).pack(fill="x", padx=px(6))
+    def _build(self):
+        cv = self.cv
+        self._rects = {}
+        for key, _label in self.ORDER:
+            self._rects[key] = self._span(key)
+
+        self._photo = None
+        self._cache = {}        # (hot, 高度) -> 画好的图，来回划的时候不用重画
+        self._img_item = cv.create_image(0, 0, anchor="nw")
+
+        # 底部提示文字：字体本身有抗锯齿，这行留给 Canvas 画
+        self._msg_item = cv.create_text(
+            px(self.W) // 2, px(self._height()), text="", fill=ERR,
+            font=(FONT, 8), width=px(self.W - 4), justify="center", anchor="n")
+
+        self._render()
+
+    # ---- 绘制 ----
+
+    def _render(self):
+        """把条身（渐变 + 把手 + 高亮块 + 四个图标）画成一张位图贴上去。"""
+        w, h = px(self.W), self._h
+        if not _PIL_OK:
+            self._render_plain(w, h)
+            return
+
+        key = (self._hot, h)
+        if key in self._cache:
+            self._photo = self._cache[key]
+            self.cv.itemconfigure(self._img_item, image=self._photo)
+            self.cv.tag_lower(self._img_item)
+            return
+
+        # 渐变先在 1 倍尺寸铺好，再整体放大 4 倍当底 —— 渐变本身不需要超采样
+        s = 4
+        base = _PILImage.new("RGB", (w, h), BAR_CV_TOP)
+        d = _PILDraw.Draw(base)
+        top, bot = _rgb(BAR_CV_TOP), _rgb(BAR_CV_BOT)
+        for i in range(h):
+            t = i / max(h - 1, 1)
+            d.line([(0, i), (w, i)],
+                   fill=tuple(int(top[k] + (bot[k] - top[k]) * t) for k in range(3)))
+
+        big = base.resize((w * s, h * s), _PILImage.BILINEAR)
+        bd = _PILDraw.Draw(big)
+        bd.rectangle([0, 0, w * s - 1, h * s - 1], outline=BAR_EDGE, width=s)
+
+        # 顶部把手
+        cx = w // 2
+        gy = px(self.GRIP_H) // 2
+        bd.rounded_rectangle([(cx - px(7)) * s, (gy - px(2)) * s,
+                              (cx + px(7)) * s, (gy + px(2)) * s],
+                             radius=px(2) * s, fill=BAR_GRIP)
+
+        # 悬停那一格的底：圆角矩形 + 一圈青色描边
+        if self._hot in self._rects:
+            y0, y1 = self._rects[self._hot]
+            bd.rounded_rectangle([px(4) * s, (y0 + px(2)) * s,
+                                  (px(self.W) - px(4)) * s, (y1 - px(2)) * s],
+                                 radius=px(9) * s, fill=BAR_HOT,
+                                 outline=BAR_HOT_EDGE, width=s)
+
+        for btn, _label in self.ORDER:      # 别用 key 命名，下面缓存还要用这个变量
+            y0, y1 = self._rects[btn]
+            color = ((BAR_WARM if btn == "reset" else ACCENT)
+                     if btn == self._hot else self._idle_color(btn))
+            self._draw_icon(bd, btn, cx, (y0 + y1) // 2, color, s)
+
+        im = big.resize((w, h), _PILImage.LANCZOS)
+        self._photo = _PILTk.PhotoImage(im)
+        self._cache[key] = self._photo
+        self.cv.itemconfigure(self._img_item, image=self._photo)
+        self.cv.tag_lower(self._img_item)
+
+    def _draw_icon(self, d, key, cx, cy, color, s):
+        """四个图标都用多边形/椭圆画，4 倍超采样后缩小，边上不带毛刺。"""
+        def z(v):
+            return int(round(v * s))
+
+        if key in ("up", "down"):
+            hd = px(9)          # 圆心到箭尖
+            sh = px(6)          # 箭头半宽
+            st = px(1.3)        # 杆半宽
+            sign = -1 if key == "up" else 1
+            tip = cy + sign * hd
+            neck = cy + sign * px(1)
+            tail = cy - sign * hd
+            pts = [(cx, tip), (cx + sh, neck), (cx + st, neck),
+                   (cx + st, tail), (cx - st, tail), (cx - st, neck),
+                   (cx - sh, neck)]
+            d.polygon([(z(x), z(y)) for x, y in pts], fill=color)
+
+        elif key == "tap":
+            r = px(8)
+            d.ellipse([z(cx - r), z(cy - r), z(cx + r), z(cy + r)],
+                      outline=color, width=z(px(1.8)))
+            r2 = px(2.6)
+            d.ellipse([z(cx - r2), z(cy - r2), z(cx + r2), z(cy + r2)], fill=color)
+
+        else:                   # reset：右上方留口的回环箭头
+            r = px(8)
+            d.arc([z(cx - r), z(cy - r), z(cx + r), z(cy + r)],
+                  start=40, end=320, fill=color, width=z(px(1.8)))
+            # 箭头尖钉在弧的右上端点（320° 处），沿着顺时针切线方向伸出去，
+            # 不然会像凭空多出来的一撇，接不上弧。
+            tip_x, tip_y = cx + px(6.1), cy - px(5.1)
+            tri = [(tip_x + px(2.4), tip_y + px(2.9)),
+                   (tip_x - px(3.1), tip_y + px(2.6)),
+                   (tip_x + px(3.1), tip_y - px(2.6))]
+            d.polygon([(z(x), z(y)) for x, y in tri], fill=color)
+
+    def _render_plain(self, w, h):
+        """没有 Pillow 的退路：纯色底 + 字体图标，锯齿认了。"""
+        cv = self.cv
+        cv.delete("fb")
+        cv.create_rectangle(0, 0, w, h, fill=BAR_CV_TOP, outline=BAR_EDGE, tags="fb")
+        cx = w // 2
+        gy = px(self.GRIP_H) // 2
+        _round_rect(cv, cx - px(7), gy - px(2), cx + px(7), gy + px(2), px(2),
+                    fill=BAR_GRIP, outline="", tags="fb")
+        if self._hot in self._rects:
+            y0, y1 = self._rects[self._hot]
+            _round_rect(cv, px(4), y0 + px(2), px(self.W) - px(4), y1 - px(2), px(9),
+                        fill=BAR_HOT, outline=BAR_HOT_EDGE, tags="fb")
+        glyph = {"up": "\u2191", "tap": "\u25ce", "down": "\u2193", "reset": "\u21ba"}
+        for key, _label in self.ORDER:
+            y0, y1 = self._rects[key]
+            color = ((BAR_WARM if key == "reset" else ACCENT)
+                     if key == self._hot else self._idle_color(key))
+            cv.create_text(cx, (y0 + y1) // 2, text=glyph[key], fill=color,
+                           font=(SYMBOL_FONT, 15), tags="fb")
+        cv.tag_lower("fb")
+
+    def _idle_color(self, key):
+        return BAR_WARM if key == "reset" else BAR_ICON
+
+    # ---- 事件 ----
+
+    def _bind(self):
+        cv = self.cv
+        cv.bind("<Button-1>", self._press_ev)
+        cv.bind("<B1-Motion>", self._motion_ev)
+        cv.bind("<ButtonRelease-1>", self._release_ev)
+        cv.bind("<Motion>", self._hover_ev)
+        cv.bind("<Enter>", self._on_enter)
+        cv.bind("<Leave>", self._on_leave)
+        for w in (self.win, cv):
+            w.bind("<Button-3>", self._menu)
+
+    def _hit(self, y):
+        if y < px(self.GRIP_H):
+            return "grip"
+        for key, _ in self.ORDER:
+            y0, y1 = self._rects[key]
+            if y0 <= y <= y1:
+                return key
+        return None
+
+    def _press_ev(self, event):
+        self._press = (event.x_root, event.y_root, self._hit(event.y))
+        self._grab_off = (event.x_root - self.win.winfo_x(),
+                          event.y_root - self.win.winfo_y())
+        self._moved = False
+
+    def _motion_ev(self, event):
+        if not self._press:
+            return
+        if not self._moved:
+            if (abs(event.x_root - self._press[0])
+                    + abs(event.y_root - self._press[1]) <= px(3)):
+                return
+            # 抖了一下就当作拖，别误触发手势
+            self._moved = True
+            self._set_hot(None)
+            self._cursor("grip")
+        self.win.geometry("+%d+%d" % (event.x_root - self._grab_off[0],
+                                      event.y_root - self._grab_off[1]))
+
+    def _release_ev(self, event):
+        press, self._press = self._press, None
+        moved, self._moved = self._moved, False     # 复位，否则拖完之后 hover 一直不亮
+        if not press:
+            return
+        if moved:
+            # 拖完手还压在条上：立刻把那一格的高亮补回来，不用再晃一下鼠标
+            self._set_hot(self._hit(event.y))
+            return
+        key = press[2]
+        if key and key == self._hit(event.y) and key in self._rects:
+            self._fire(key)
+
+    def _fire(self, key):
+        if key == "reset":
+            self.app.restart()
+        else:
+            self.app.gesture(key)
+
+    def _hover_ev(self, event):
+        if self._moved:
+            return
+        key = self._hit(event.y)
+        self._set_hot(key)
+        self._cursor(key)
+
+    def _cursor(self, key):
+        """把手区显示「可移动」光标，按钮区显示手型 —— 告诉人这里能干嘛。"""
+        want = "fleur" if key == "grip" else ("hand2" if key else "")
+        if want != self._cur:
+            self._cur = want
+            try:
+                self.cv.configure(cursor=want)
+            except tk.TclError:
+                pass
+
+    def _set_hot(self, key):
+        """悬停高亮：按钮垫一块圆角亮底、图标转成强调色，然后整张图重绘。"""
+        if key == self._hot:
+            return
+        self._hot = key
+        self._render()
 
     # ---- 位置 / 拖动 ----
 
@@ -558,22 +808,21 @@ class Bar:
         self._refresh_alpha()        # overrideredirect 窗口要在 map 之后设一次才稳
         self.win.lift()
 
-    def _drag_start(self, event):
-        self._ox = event.x_root - self.win.winfo_x()
-        self._oy = event.y_root - self.win.winfo_y()
-
-    def _drag(self, event):
-        self.win.geometry("+%d+%d" % (event.x_root - self._ox,
-                                      event.y_root - self._oy))
+    def _corner(self):
+        """Win11 的窗口圆角：无边框窗口不会自动有，得手动申请一次。没有这 API 就算了。"""
+        if os.name != "nt":
+            return
+        try:
+            self.win.update_idletasks()
+            raw = self.win.winfo_id()
+            hwnd = ctypes.windll.user32.GetParent(raw) or raw
+            # DWMWA_WINDOW_CORNER_PREFERENCE=33, DWMWCP_ROUND=2
+            ctypes.windll.dwmapi.DwmSetWindowAttribute(
+                hwnd, 33, ctypes.byref(ctypes.c_int(2)), 4)
+        except Exception:
+            pass
 
     # ---- 透明度 ----
-
-    def _bind_hover(self, widget):
-        """窗口和所有子控件都挂上 Enter/Leave，否则在按钮之间移动会闪。"""
-        widget.bind("<Enter>", self._on_enter, add="+")
-        widget.bind("<Leave>", self._on_leave, add="+")
-        for child in widget.winfo_children():
-            self._bind_hover(child)
 
     def _on_enter(self, _event=None):
         self._cancel_hover()
@@ -581,7 +830,7 @@ class Bar:
         self._refresh_alpha()
 
     def _on_leave(self, _event=None):
-        # 从 ▲ 移到 ● 会先收到 Leave 再收到 Enter，所以晚一点再决定，避免闪烁
+        self._set_hot(None)
         self._cancel_hover()
         self._hovering = False
         try:
@@ -617,28 +866,35 @@ class Bar:
             value = BAR_ALPHA
         self._set_alpha(value)
 
-    # ---- 提示行：有内容才占位 ----
+    # ---- 提示行 ----
 
-    def _show_msg(self, text, color):
-        self.msg.configure(text=text, fg=color)
-        if not self._msg_packed:
-            self.msg.pack(fill="x", pady=(0, px(3)))
-            self._msg_packed = True
+    def _set_msg(self, text, color):
+        """提示文字：有内容才把条撑长一行，清空就缩回去，不留死白。"""
+        if text == self._msg_text:
+            self.cv.itemconfigure(self._msg_item, fill=color)
+            return
+        self._msg_text = text
+        self.cv.itemconfigure(self._msg_item, text=text, fill=color)
+        self._resize()
 
-    def _hide_msg(self):
-        self.msg.configure(text="")
-        if self._msg_packed:
-            self.msg.pack_forget()
-            self._msg_packed = False
-
-    # ---- 状态 ----
+    def _resize(self):
+        """提示文字有几行就长多高 —— 不写死，免得换行后被裁掉。"""
+        base = px(self._base_h())
+        if self._msg_text:
+            box = self.cv.bbox(self._msg_item) or (0, 0, 0, px(self.MSG_H))
+            self._h = (base + px(self.MSG_GAP)
+                       + max(box[3] - box[1], px(10)) + px(self.PAD_B))
+        else:
+            self._h = px(self._height())
+        if len(self._cache) > 24:   # 高度组合就那几种，攒多了才清一次
+            self._cache.clear()
+        self.cv.configure(height=self._h)
+        self.cv.coords(self._msg_item, px(self.W) // 2, base + px(self.MSG_GAP))
+        self._render()
 
     def note(self, text):
         self._flash_seq += 1        # 常驻提示一出现，就别让 flash 的定时器再清它
-        if text:
-            self._show_msg(text, ERR)
-        else:
-            self._hide_msg()
+        self._set_msg(text or "", ERR)
         self._alert = bool(text)
         self._refresh_alpha()
 
@@ -646,13 +902,13 @@ class Bar:
         """临时提示，几秒后自己消失。"""
         self._flash_seq += 1
         seq = self._flash_seq
-        self._show_msg(text, WARN)
+        self._set_msg(text, WARN)
         self._alert = True
         self._refresh_alpha()
 
         def clear():
-            if seq == self._flash_seq and self.msg.cget("text") == text:
-                self._hide_msg()
+            if seq == self._flash_seq and self._msg_text == text:
+                self._set_msg("", ERR)
                 self._alert = False
                 self._refresh_alpha()
 
@@ -662,9 +918,11 @@ class Bar:
             pass
 
     def clear_note(self):
-        self._hide_msg()
+        self._set_msg("", ERR)
         self._alert = False
         self._refresh_alpha()
+
+    # ---- 其它 ----
 
     def _menu(self, event):
         m = tk.Menu(self.win, tearoff=0)

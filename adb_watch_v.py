@@ -7,7 +7,7 @@ adb-watchV —— Python + tkinter 版（原 PowerShell 版的 GUI 重构）
     · 按 Esc → 窗口下面长出 IP:端口 输入模块，点右侧 ✓ 主动连接
     · 端口通但握不上手（没配对 / 配对码过期）→ 模块换成配对，填配对端口 + 配对码，点 ✓ 主动配对
 
-悬浮操作条（默认屏幕左上角，可拖动；右键可退出）：
+悬浮操作条（默认屏幕正中，可拖动；右键可退出）：
     ▲ 上滑      ● 点按      ▼ 下滑      ↺ 重启（重新走一遍连接流程）
 
 连接逻辑与原版一致：
@@ -542,9 +542,19 @@ class Bar:
     # ---- 位置 / 拖动 ----
 
     def show_default(self):
-        """默认贴主屏左上角。"""
+        """连上后默认摆在屏幕正中（按工作区算，扣掉任务栏）。"""
         self.win.update_idletasks()
-        self.win.geometry("+%d+%d" % (px(24), px(24)))
+        w = max(self.win.winfo_width(), self.win.winfo_reqwidth())
+        h = max(self.win.winfo_height(), self.win.winfo_reqheight())
+        wa = work_area()
+        if wa:
+            left, top, right, bottom = wa
+        else:
+            left = top = 0
+            right, bottom = self.win.winfo_screenwidth(), self.win.winfo_screenheight()
+        x = left + max((right - left - w) // 2, 0)
+        y = top + max((bottom - top - h) // 2, 0)
+        self.win.geometry("+%d+%d" % (x, y))
         self._refresh_alpha()        # overrideredirect 窗口要在 map 之后设一次才稳
         self.win.lift()
 

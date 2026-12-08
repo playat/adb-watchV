@@ -9,7 +9,8 @@ adb-watchV —— Python + tkinter 版（原 PowerShell 版的 GUI 重构）
 
 悬浮操作条（默认屏幕正中，可拖动；右键可退出）：
     ↑ 上滑      ◎ 点按      ↓ 下滑      ↺ 重启（重新走一遍连接流程）
-    Canvas 矢量图标 + 竖向渐变 + Win11 圆角；悬停那格垫青色圆角底、图标转青
+    右列：＋ 媒体音量 +1 / － 减 1，中间显示当前音量（步进固定 1）
+    Pillow 超采样画图标 + 竖向渐变 + Win11 圆角；悬停那格垫青色圆角底、图标转青
 
 连接逻辑与原版一致：
     · 开扫前 adb kill-server，清掉死连接和旧 mDNS 缓存
@@ -375,6 +376,69 @@ class Adb:
         return self.run(["-s", serial, "shell", "input", "tap",
                          str(x), str(y)], 15)
 
+    # ---- 媒体音量 ----
+    # 命令入口换过代：Android 10 起 /system/bin/media 被砍掉，只剩
+    #   cmd media_session volume --stream 3 --get|--set N
+    # 老机器反过来只有 media volume。两个都试一遍，谁先认就记住谁。
+    #
+    # 另外 --set 在个别加固 ROM 上会被静默忽略（AudioHardening 只放行
+    # 系统 UI 的调用），这时退回音量键 input keyevent 24/25 —— 一格就是
+    # 设备自己的档位（有的机器 15 档对应 150 级，一按跳 10），没法再细分。
+
+    VOL_STREAM = 3                  # STREAM_MUSIC
+    VOL_RE = re.compile(r"volume is (\d+) in range \[(\d+)\.\.(\d+)\]")
+
+    def _vol_heads(self):
+        return (["shell", "cmd", "media_session", "volume"],
+                ["shell", "media", "volume"])
+
+    def _vol_run(self, serial, tail, timeout=8):
+        """跑一条 volume 命令，返回输出文本；两代命令都不认返回 None。"""
+        heads = self._vol_heads()
+        known = getattr(self, "_vol_head", None)
+        if known:                                  # 上次生效的排前面
+            heads = (known,) + tuple(h for h in heads if h != known)
+        for head in heads:
+            code, out, err, _ = self.run(
+                ["-s", serial] + head + ["--stream", str(self.VOL_STREAM)] + tail,
+                timeout)
+            text = (out or "") + (err or "")
+            if code == 127 or "not found" in text or "inaccessible" in text:
+                continue
+            self._vol_head = head
+            return text
+        return None
+
+    def volume_get(self, serial, timeout=8):
+        """返回 (当前值, 上限)，读不到返回 None。"""
+        text = self._vol_run(serial, ["--get"], timeout)
+        m = self.VOL_RE.search(text or "")
+        if not m:
+            return None
+        return int(m.group(1)), int(m.group(3))
+
+    def volume_set(self, serial, value, known=None, timeout=8):
+        """尽量设成 value，返回实际回读到的 (值, 上限)；读不到返回 None。
+
+        --set 生效就照精确值走；被 ROM 拦掉时改按一次音量键，
+        返回的仍是回读值 —— 调用方拿它显示，界面才不会和真机对不上。
+        """
+        got = known or self.volume_get(serial, timeout)
+        if not got:
+            return None
+        cur, top = got
+        want = max(0, min(top, int(value)))
+        if want == cur:
+            return got
+        self._vol_run(serial, ["--set", str(want)], timeout)
+        again = self.volume_get(serial, timeout)
+        if again and again[0] == want:
+            return again
+        # 精确设定没落地：退回音量键，只按一次，避免在 10 级步长上来回过冲
+        key = "24" if want > cur else "25"
+        self.run(["-s", serial, "shell", "input", "keyevent", key], 8)
+        return self.volume_get(serial, timeout) or again or got
+
 
 # ---------------------------------------------------------------- 全局热键
 
@@ -508,9 +572,12 @@ def _round_rect(cv, x0, y0, x1, y1, r, **kw):
 
 
 class Bar:
-    """竖着的悬浮条：上滑 / 点按 / 下滑 / 重启。图标是 Canvas 矢量的，可拖动，右键退出。"""
+    """竖着的悬浮条：左列上滑 / 点按 / 下滑 / 重启，右列媒体音量 ±1 和当前值。"""
 
-    W = 58              # 逻辑宽度（再窄「设备已离线」就折行了）
+    W = 58              # 主列逻辑宽度（再窄「设备已离线」就折行了）
+    VOL_W = 40          # 右侧音量列宽度
+    VOL_GAP = 4         # 两列之间的缝
+    WIN_W = W + VOL_GAP + VOL_W
     GRIP_H = 13         # 顶部把手区
     BTN_H = 42
     GAP = 2
@@ -519,6 +586,7 @@ class Bar:
     MSG_GAP = 3
 
     ORDER = (("up", "上滑"), ("tap", "点按"), ("down", "下滑"), ("reset", "重启"))
+    VOL_ORDER = (("vol_up", "音量+"), ("vol_down", "音量−"))
 
     def __init__(self, app):
         self.app = app
@@ -540,13 +608,23 @@ class Bar:
         self._cur = None            # 当前鼠标样式，避免每帧重复设置
         self._h = px(self._height())    # 画布当前高度（物理像素）
 
+        # 音量：步进按 1 算，但连点时把步数攒起来，一次 adb 走完
+        self._vol = None            # 当前媒体音量；还没读到就是 None
+        self._vol_steps = 0
+        self._vol_busy = False
+        self._vol_lock = threading.Lock()
+
         self.cv = tk.Canvas(self.win, bg=BAR_CV_TOP, bd=0, highlightthickness=0,
-                            width=px(self.W), height=self._h)
+                            width=px(self.WIN_W), height=self._h)
         self.cv.pack()
 
         self._build()
         self._bind()
         self._corner()
+        try:
+            self.win.after(400, self.sync_volume)   # 起来后补一次音量初值
+        except tk.TclError:
+            pass
 
     # ---- 构建 ----
 
@@ -568,11 +646,33 @@ class Bar:
             y += px(self.BTN_H) + px(self.GAP)
         return y, y
 
+    def _vol_span(self, key):
+        """音量列按三段分：上 +、中数字、下 −，整列跟左边四格一样高。"""
+        y0, y1 = px(self.GRIP_H), px(self._base_h())
+        step = (y1 - y0) // 3
+        if key == "vol_up":
+            return y0, y0 + step
+        return y1 - step, y1
+
+    def _vol_mid(self):
+        """音量列中间那块显示数字的区域（上下边界）。"""
+        y0, y1 = px(self.GRIP_H), px(self._base_h())
+        step = (y1 - y0) // 3
+        return y0 + step, y1 - step
+
+    def _rect(self, key):
+        """某个可点区域的矩形 (x0, y0, x1, y1)，物理像素。"""
+        if key in ("vol_up", "vol_down"):
+            y0, y1 = self._vol_span(key)
+            return px(self.W + self.VOL_GAP), y0, px(self.WIN_W), y1
+        y0, y1 = self._span(key)
+        return 0, y0, px(self.W), y1
+
     def _build(self):
         cv = self.cv
         self._rects = {}
-        for key, _label in self.ORDER:
-            self._rects[key] = self._span(key)
+        for key, _label in self.ORDER + self.VOL_ORDER:
+            self._rects[key] = self._rect(key)
 
         self._photo = None
         self._cache = {}        # (hot, 高度) -> 画好的图，来回划的时候不用重画
@@ -580,16 +680,22 @@ class Bar:
 
         # 底部提示文字：字体本身有抗锯齿，这行留给 Canvas 画
         self._msg_item = cv.create_text(
-            px(self.W) // 2, px(self._height()), text="", fill=ERR,
-            font=(FONT, 8), width=px(self.W - 4), justify="center", anchor="n")
+            px(self.WIN_W) // 2, px(self._height()), text="", fill=ERR,
+            font=(FONT, 8), width=px(self.WIN_W - 4), justify="center", anchor="n")
+
+        # 音量数字：也跟着一块画布走，不参与位图缓存
+        vx = (px(self.W + self.VOL_GAP) + px(self.WIN_W)) // 2
+        a, b = self._vol_mid()
+        self._vol_item = cv.create_text(vx, (a + b) // 2, text="", fill=BAR_ICON,
+                                        font=(FONT, 10))
 
         self._render()
 
     # ---- 绘制 ----
 
     def _render(self):
-        """把条身（渐变 + 把手 + 高亮块 + 四个图标）画成一张位图贴上去。"""
-        w, h = px(self.W), self._h
+        """把条身（渐变 + 把手 + 高亮块 + 图标）画成一张位图贴上去。"""
+        w, h = px(self.WIN_W), self._h
         if not _PIL_OK:
             self._render_plain(w, h)
             return
@@ -615,26 +721,37 @@ class Bar:
         bd = _PILDraw.Draw(big)
         bd.rectangle([0, 0, w * s - 1, h * s - 1], outline=BAR_EDGE, width=s)
 
-        # 顶部把手
-        cx = w // 2
+        # 顶部把手（只压在主列上，音量那一列留空好拖）
+        cx = px(self.W) // 2
         gy = px(self.GRIP_H) // 2
         bd.rounded_rectangle([(cx - px(7)) * s, (gy - px(2)) * s,
                               (cx + px(7)) * s, (gy + px(2)) * s],
                              radius=px(2) * s, fill=BAR_GRIP)
 
+        # 两列之间的分隔线，让音量像挂在旁边的独立小柱
+        sx = px(self.W + self.VOL_GAP // 2) * s
+        bd.line([sx, px(self.GRIP_H) * s, sx, px(self._base_h()) * s],
+                fill=BAR_EDGE, width=s)
+
         # 悬停那一格的底：圆角矩形 + 一圈青色描边
         if self._hot in self._rects:
-            y0, y1 = self._rects[self._hot]
-            bd.rounded_rectangle([px(4) * s, (y0 + px(2)) * s,
-                                  (px(self.W) - px(4)) * s, (y1 - px(2)) * s],
+            x0, y0, x1, y1 = self._rects[self._hot]
+            bd.rounded_rectangle([(x0 + px(3)) * s, (y0 + px(2)) * s,
+                                  (x1 - px(3)) * s, (y1 - px(2)) * s],
                                  radius=px(9) * s, fill=BAR_HOT,
                                  outline=BAR_HOT_EDGE, width=s)
 
         for btn, _label in self.ORDER:      # 别用 key 命名，下面缓存还要用这个变量
-            y0, y1 = self._rects[btn]
+            y0, y1 = self._rects[btn][1], self._rects[btn][3]
             color = ((BAR_WARM if btn == "reset" else ACCENT)
                      if btn == self._hot else self._idle_color(btn))
             self._draw_icon(bd, btn, cx, (y0 + y1) // 2, color, s)
+
+        vx = (px(self.W + self.VOL_GAP) + w) // 2
+        for btn, _label in self.VOL_ORDER:
+            y0, y1 = self._rects[btn][1], self._rects[btn][3]
+            color = ACCENT if btn == self._hot else self._idle_color(btn)
+            self._draw_icon(bd, btn, vx, (y0 + y1) // 2, color, s)
 
         im = big.resize((w, h), _PILImage.LANCZOS)
         self._photo = _PILTk.PhotoImage(im)
@@ -667,6 +784,17 @@ class Bar:
             r2 = px(2.6)
             d.ellipse([z(cx - r2), z(cy - r2), z(cx + r2), z(cy + r2)], fill=color)
 
+        elif key in ("vol_up", "vol_down"):     # 音量：粗横杠，+ 再加一竖
+            arm = px(7)
+            th = px(1.5)
+            d.rounded_rectangle([z(cx - arm), z(cy - th),
+                                 z(cx + arm), z(cy + th)],
+                                radius=z(th), fill=color)
+            if key == "vol_up":
+                d.rounded_rectangle([z(cx - th), z(cy - arm),
+                                     z(cx + th), z(cy + arm)],
+                                    radius=z(th), fill=color)
+
         else:                   # reset：右上方留口的回环箭头
             r = px(8)
             d.arc([z(cx - r), z(cy - r), z(cx + r), z(cy + r)],
@@ -684,21 +812,26 @@ class Bar:
         cv = self.cv
         cv.delete("fb")
         cv.create_rectangle(0, 0, w, h, fill=BAR_CV_TOP, outline=BAR_EDGE, tags="fb")
-        cx = w // 2
+        cx = px(self.W) // 2
         gy = px(self.GRIP_H) // 2
         _round_rect(cv, cx - px(7), gy - px(2), cx + px(7), gy + px(2), px(2),
                     fill=BAR_GRIP, outline="", tags="fb")
+        # 两列之间的分隔线
+        sx = px(self.W + self.VOL_GAP // 2)
+        cv.create_line(sx, px(self.GRIP_H), sx, px(self._base_h()),
+                       fill=BAR_EDGE, tags="fb")
         if self._hot in self._rects:
-            y0, y1 = self._rects[self._hot]
-            _round_rect(cv, px(4), y0 + px(2), px(self.W) - px(4), y1 - px(2), px(9),
+            x0, y0, x1, y1 = self._rects[self._hot]
+            _round_rect(cv, x0 + px(3), y0 + px(2), x1 - px(3), y1 - px(2), px(9),
                         fill=BAR_HOT, outline=BAR_HOT_EDGE, tags="fb")
-        glyph = {"up": "\u2191", "tap": "\u25ce", "down": "\u2193", "reset": "\u21ba"}
-        for key, _label in self.ORDER:
-            y0, y1 = self._rects[key]
-            color = ((BAR_WARM if key == "reset" else ACCENT)
-                     if key == self._hot else self._idle_color(key))
-            cv.create_text(cx, (y0 + y1) // 2, text=glyph[key], fill=color,
-                           font=(SYMBOL_FONT, 15), tags="fb")
+        glyph = {"up": "\u2191", "tap": "\u25ce", "down": "\u2193",
+                 "reset": "\u21ba", "vol_up": "+", "vol_down": "\u2212"}
+        for key, _label in self.ORDER + self.VOL_ORDER:
+            x0, y0, x1, y1 = self._rects[key]
+            color = (ACCENT if key in ("up", "tap", "down", "vol_up", "vol_down")
+                     else BAR_WARM) if key == self._hot else self._idle_color(key)
+            cv.create_text((x0 + x1) // 2, (y0 + y1) // 2, text=glyph[key],
+                           fill=color, font=(SYMBOL_FONT, 15), tags="fb")
         cv.tag_lower("fb")
 
     def _idle_color(self, key):
@@ -717,17 +850,18 @@ class Bar:
         for w in (self.win, cv):
             w.bind("<Button-3>", self._menu)
 
-    def _hit(self, y):
+    def _hit(self, x, y):
+        """按坐标找落在哪个区域：grip / 四个手势键 / 音量加减。"""
         if y < px(self.GRIP_H):
             return "grip"
-        for key, _ in self.ORDER:
-            y0, y1 = self._rects[key]
-            if y0 <= y <= y1:
+        for key, _ in self.ORDER + self.VOL_ORDER:
+            x0, y0, x1, y1 = self._rects[key]
+            if x0 <= x <= x1 and y0 <= y <= y1:
                 return key
         return None
 
     def _press_ev(self, event):
-        self._press = (event.x_root, event.y_root, self._hit(event.y))
+        self._press = (event.x_root, event.y_root, self._hit(event.x, event.y))
         self._grab_off = (event.x_root - self.win.winfo_x(),
                           event.y_root - self.win.winfo_y())
         self._moved = False
@@ -753,22 +887,24 @@ class Bar:
             return
         if moved:
             # 拖完手还压在条上：立刻把那一格的高亮补回来，不用再晃一下鼠标
-            self._set_hot(self._hit(event.y))
+            self._set_hot(self._hit(event.x, event.y))
             return
         key = press[2]
-        if key and key == self._hit(event.y) and key in self._rects:
+        if key and key == self._hit(event.x, event.y) and key in self._rects:
             self._fire(key)
 
     def _fire(self, key):
         if key == "reset":
             self.app.restart()
+        elif key in ("vol_up", "vol_down"):
+            self._vol_bump(1 if key == "vol_up" else -1)
         else:
             self.app.gesture(key)
 
     def _hover_ev(self, event):
         if self._moved:
             return
-        key = self._hit(event.y)
+        key = self._hit(event.x, event.y)
         self._set_hot(key)
         self._cursor(key)
 
@@ -788,6 +924,72 @@ class Bar:
             return
         self._hot = key
         self._render()
+
+    # ---- 媒体音量 ----
+
+    def sync_volume(self):
+        """连上后读一次当前音量填到中间那格；adb 放后台，别卡 UI。"""
+        if not self.app.device:
+            return
+        threading.Thread(target=self._vol_sync_worker, daemon=True).start()
+
+    def _vol_sync_worker(self):
+        got = self.app.adb.volume_get(self.app.device)
+        if got:
+            self.app.ui(lambda v=got[0]: self._vol_show(v))
+
+    def _vol_bump(self, delta):
+        """点一下走 1 格。连点就把步数攒着，轮到 worker 时一次走完。"""
+        if not self.app.device:
+            return
+        with self._vol_lock:
+            self._vol_steps += delta
+            if self._vol_busy:
+                return
+            self._vol_busy = True
+        threading.Thread(target=self._vol_worker, daemon=True).start()
+
+    def _vol_worker(self):
+        while True:
+            with self._vol_lock:
+                steps, self._vol_steps = self._vol_steps, 0
+                if not steps:
+                    self._vol_busy = False
+                    return
+            got = self.app.adb.volume_get(self.app.device)
+            if not got:
+                self.app.ui(lambda: self.flash("音量读不到"))
+                with self._vol_lock:
+                    self._vol_steps = 0
+                    self._vol_busy = False
+                return
+            cur, top = got
+            new = max(0, min(top, cur + steps))
+            real = self.app.adb.volume_set(
+                self.app.device, new, known=got) if new != cur else got
+            shown = real[0] if real else new
+            self.app.ui(lambda v=shown: self._vol_show(v, hot=True))
+
+    def _vol_show(self, value, hot=False):
+        try:
+            self._vol = value
+            self.cv.itemconfigure(self._vol_item, text=str(value),
+                                  fill=ACCENT if hot else BAR_ICON)
+        except tk.TclError:          # 条已经被重启销毁了
+            return
+        if hot:
+            self.flash("音量 %d" % value, ms=1200)
+            try:
+                self.win.after(1400, self._vol_cool)
+            except tk.TclError:
+                pass
+
+    def _vol_cool(self):
+        try:
+            if self._hot not in ("vol_up", "vol_down"):
+                self.cv.itemconfigure(self._vol_item, fill=BAR_ICON)
+        except tk.TclError:
+            pass
 
     # ---- 位置 / 拖动 ----
 
@@ -889,7 +1091,7 @@ class Bar:
         if len(self._cache) > 24:   # 高度组合就那几种，攒多了才清一次
             self._cache.clear()
         self.cv.configure(height=self._h)
-        self.cv.coords(self._msg_item, px(self.W) // 2, base + px(self.MSG_GAP))
+        self.cv.coords(self._msg_item, px(self.WIN_W) // 2, base + px(self.MSG_GAP))
         self._render()
 
     def note(self, text):
@@ -1618,6 +1820,16 @@ class App:
         for w in self.octets + [self.port_entry]:
             w.bind("<Return>", lambda e: self.do_manual())
         self.octets[-1].bind("<Return>", lambda e: self.port_entry.focus_set())
+
+        # 主动入口：没配对过的机器连不上时，不用等它自动转，自己点进来
+        pair_link = tk.Label(f, text="没配对过？用配对码配对 →", bg=BG, fg=MUTED,
+                             font=(FONT, 8), cursor="hand2")
+        pair_link.grid(row=1, column=0, columnspan=col + 2, sticky="w",
+                       pady=(px(7), 0))
+        pair_link.bind("<Button-1>", lambda e: self.enter_pair(direct=False))
+        pair_link.bind("<Enter>", lambda e: pair_link.configure(fg=FG))
+        pair_link.bind("<Leave>", lambda e: pair_link.configure(fg=MUTED))
+
         self._focus_octet()
         self.fit()
 
@@ -1629,6 +1841,16 @@ class App:
                 return
         self.octets[-1].focus_set()
         self.octets[-1].selection_range(0, "end")
+
+    def _current_host(self):
+        """把四段拼成 IP；有一段不合法就返回空串。"""
+        seg = []
+        for w in self.octets:
+            t = w.get().strip()
+            if not t.isdigit() or not 0 <= int(t) <= 255:
+                return ""
+            seg.append(str(int(t)))
+        return ".".join(seg) if len(seg) == IP_SEGS else ""
 
     def _last_host(self):
         return self.recent[0][0] if self.recent else ""
@@ -1680,18 +1902,26 @@ class App:
     # ============================================================ 配对模块
 
     def enter_pair(self, direct=False):
-        """连不上就换成配对模块，主动配对。direct=True 表示是扫描阶段转过来的。"""
+        """换成配对模块。direct=True 表示是扫描阶段自动转过来的，否则是手动点的。"""
+        # 手动页里已经填好的 IP 可以带过去，省得配对时再抄一遍
+        typed_host = self._current_host()
         self.state = "pair"
         self.clear_body()
         self.dot_color(WARN)
 
         if direct:
-            self.say("配对", "扫到的端口是通的，但三次都没握上手 —— 多半是没配对过，配一次就好。")
+            self.say("配对",
+                     "扫到的端口是通的，但三次都没握上手。\n"
+                     "多半是这台设备还没配对过 —— 配一次就好。")
         else:
-            self.say("配对", "没连上。手机上点『使用配对码配对设备』，抄弹窗里的地址和 6 位码。")
+            # 手动换行：让「六位码。」和「配对端口…」各占一行，别在词中间断开
+            self.say("配对",
+                     "手机上点『使用配对码配对设备』，照弹窗填地址和六位码。\n"
+                     "配对端口每次都不一样，别填成连接端口。")
 
-        hint_host = ""
-        if self.manual_cp:
+        # 手动页点进来的用当前填的地址；扫描自动转过来的沿用刚连的那个目标
+        hint_host = typed_host
+        if not hint_host and direct and self.manual_cp:
             hint_host = parse_hostport(self.manual_cp)[0]
 
         f = tk.Frame(self.body, bg=BG)

@@ -613,6 +613,7 @@ class Bar:
         self._vol_steps = 0
         self._vol_busy = False
         self._vol_lock = threading.Lock()
+        self._edit = None           # 点数字后就地弹出的输入框，结束即销毁
 
         self.cv = tk.Canvas(self.win, bg=BAR_CV_TOP, bd=0, highlightthickness=0,
                             width=px(self.WIN_W), height=self._h)
@@ -662,8 +663,9 @@ class Bar:
 
     def _rect(self, key):
         """某个可点区域的矩形 (x0, y0, x1, y1)，物理像素。"""
-        if key in ("vol_up", "vol_down"):
-            y0, y1 = self._vol_span(key)
+        if key in ("vol_up", "vol_down", "vol_mid"):
+            y0, y1 = (self._vol_mid() if key == "vol_mid"
+                      else self._vol_span(key))
             return px(self.W + self.VOL_GAP), y0, px(self.WIN_W), y1
         y0, y1 = self._span(key)
         return 0, y0, px(self.W), y1
@@ -671,7 +673,8 @@ class Bar:
     def _build(self):
         cv = self.cv
         self._rects = {}
-        for key, _label in self.ORDER + self.VOL_ORDER:
+        # vol_mid 也塞进来：悬停时能跟按钮一样亮起一块，告诉人这块能点
+        for key, _label in self.ORDER + self.VOL_ORDER + (("vol_mid", "音量"),):
             self._rects[key] = self._rect(key)
 
         self._photo = None
@@ -851,11 +854,10 @@ class Bar:
             w.bind("<Button-3>", self._menu)
 
     def _hit(self, x, y):
-        """按坐标找落在哪个区域：grip / 四个手势键 / 音量加减。"""
+        """按坐标找落在哪个区域：grip / 四个手势键 / 音量加减 / 中间数字。"""
         if y < px(self.GRIP_H):
             return "grip"
-        for key, _ in self.ORDER + self.VOL_ORDER:
-            x0, y0, x1, y1 = self._rects[key]
+        for key, (x0, y0, x1, y1) in self._rects.items():
             if x0 <= x <= x1 and y0 <= y <= y1:
                 return key
         return None
@@ -898,6 +900,8 @@ class Bar:
             self.app.restart()
         elif key in ("vol_up", "vol_down"):
             self._vol_bump(1 if key == "vol_up" else -1)
+        elif key == "vol_mid":
+            self._vol_edit()
         else:
             self.app.gesture(key)
 
@@ -909,8 +913,13 @@ class Bar:
         self._cursor(key)
 
     def _cursor(self, key):
-        """把手区显示「可移动」光标，按钮区显示手型 —— 告诉人这里能干嘛。"""
-        want = "fleur" if key == "grip" else ("hand2" if key else "")
+        """把手区「可移动」、数字区「可输入」，按钮区手型 —— 告诉人这里能干嘛。"""
+        if key == "grip":
+            want = "fleur"
+        elif key == "vol_mid":
+            want = "xterm"
+        else:
+            want = "hand2" if key else ""
         if want != self._cur:
             self._cur = want
             try:
@@ -970,6 +979,25 @@ class Bar:
             shown = real[0] if real else new
             self.app.ui(lambda v=shown: self._vol_show(v, hot=True))
 
+    def _vol_to(self, value):
+        """直接设到某个值（输入框用）；越界在 worker 里夹到 [0, 上限]。"""
+        if not self.app.device:
+            return
+        threading.Thread(target=self._vol_to_worker,
+                         args=(value,), daemon=True).start()
+
+    def _vol_to_worker(self, value):
+        got = self.app.adb.volume_get(self.app.device)
+        if not got:
+            self.app.ui(lambda: self.flash("音量读不到"))
+            return
+        cur, top = got
+        want = max(0, min(top, int(value)))
+        real = (self.app.adb.volume_set(self.app.device, want, known=got)
+                if want != cur else got)
+        shown = real[0] if real else want
+        self.app.ui(lambda v=shown: self._vol_show(v, hot=True))
+
     def _vol_show(self, value, hot=False):
         try:
             self._vol = value
@@ -990,6 +1018,78 @@ class Bar:
                 self.cv.itemconfigure(self._vol_item, fill=BAR_ICON)
         except tk.TclError:
             pass
+
+    # ---- 直接输入音量 ----
+
+    def _vol_edit(self):
+        """点中间的数字就地变成输入框，敲个数回车就设过去。"""
+        if self._edit is not None or not self.app.device:
+            return
+        a, b = self._vol_mid()
+        x0 = px(self.W + self.VOL_GAP)
+        w = px(self.WIN_W) - x0
+        ent = tk.Entry(
+            self.cv, bd=0, relief="flat", justify="center",
+            bg=BAR_HOT, fg=BAR_WARM, insertbackground=BAR_WARM,
+            selectbackground=BAR_HOT_EDGE, selectforeground="#ffffff",
+            highlightthickness=max(px(1), 1),
+            highlightbackground=BAR_HOT_EDGE, highlightcolor=ACCENT,
+            font=(FONT, 9))
+        ent.place(x=x0 + px(3), y=a + px(4),
+                  width=max(w - px(6), px(18)),
+                  height=max((b - a) - px(8), px(16)))
+        ent.configure(validate="key", validatecommand=(
+            self.win.register(lambda s: s == "" or (s.isdigit() and len(s) <= 4)),
+            "%P"))
+        if self._vol is not None:
+            ent.insert(0, str(self._vol))
+            ent.select_range(0, "end")
+
+        self._edit = ent
+        self.cv.itemconfigure(self._vol_item, state="hidden")
+        self._set_alpha(1.0)          # 10% 透明下根本看不清输入框
+        ent.bind("<Return>", lambda e: self._vol_commit())
+        ent.bind("<KP_Enter>", lambda e: self._vol_commit())
+        ent.bind("<Escape>", lambda e: self._vol_cancel())
+        ent.bind("<FocusOut>", lambda e: self._vol_commit())   # 点别处也算确认
+        self.win.lift()
+        self.win.focus_force()        # overrideredirect 窗口得硬抢一次焦点
+        ent.focus_force()
+        ent.icursor("end")
+
+    def _vol_commit(self):
+        ent = self._edit
+        if ent is None:
+            return
+        try:
+            text = ent.get().strip()
+        except tk.TclError:
+            text = ""
+        self._close_edit()
+        if not text:
+            return
+        try:
+            self._vol_to(int(text))
+        except ValueError:
+            pass
+
+    def _vol_cancel(self):
+        self._close_edit()
+
+    def _close_edit(self):
+        ent, self._edit = self._edit, None
+        if ent is not None:
+            try:
+                ent.destroy()
+            except tk.TclError:
+                pass
+        try:
+            self.cv.itemconfigure(self._vol_item, state="normal")
+        except tk.TclError:
+            pass
+        self._set_hot(None)
+        self._cursor(None)
+        self._refresh_alpha()
 
     # ---- 位置 / 拖动 ----
 
@@ -1059,8 +1159,10 @@ class Bar:
             pass
 
     def _refresh_alpha(self):
-        """三条路：鼠标在上面 > 有提示文字 > 平时。10% 下文字读不出来，所以提示时提亮。"""
-        if self._hovering:
+        """三条路：在输入 > 鼠标在上面 > 有提示文字 > 平时。10% 下文字读不出来，所以会提亮。"""
+        if self._edit is not None:
+            value = 1.0
+        elif self._hovering:
             value = BAR_ALPHA_HOVER
         elif self._alert:
             value = BAR_ALPHA_MSG
@@ -1138,6 +1240,7 @@ class Bar:
 
     def destroy(self):
         self._cancel_hover()
+        self._edit = None            # 输入框跟着窗口一起没了，别留悬挂引用
         try:
             self.win.destroy()
         except tk.TclError:
